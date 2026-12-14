@@ -365,7 +365,8 @@ const DIRECT_SOURCES = [
     rows: [{ label: "Gold Current" }, null, null] },
   { id: "sms_bullion", name: "SMS Bullion", site_url: "https://smsbullion.com/LiveRates.html",
     url: FEED.replace("%s", "smsbullion.com") + "smsbullion",
-    rows: [{ label: "INDIA GOLD" }, null, null] },
+    // INDIA GOLD is per gram now (12692.70); x10 is the per-10 g MCX quote.
+    rows: [{ label: "INDIA GOLD", scale: 10 }, null, null] },
   { id: "sln_bullion", name: "SLN Bullion", site_url: "https://slnbullion.in/",
     url: FEED_443.replace("%s", "slnbullion.com") + "sln",
     extra_feeds: [{ group: "MJDMA", url: FEED_443.replace("%s", "slnbullion.com") + "slnmjdma" }],
@@ -410,8 +411,26 @@ function rowNote(source, cfg, cells) {
   return null;
 }
 
+// Case, spacing and trailing dots ignored: KJ renamed "Gold Current" to
+// "Gold Current.". Exact matches still win (see find_row).
+function labelKey(label) {
+  return label.trim().split(/\s+/).join(" ").replace(/[.\s]+$/, "").toLowerCase();
+}
+
+// A published price times a whole-number factor, in the feed's own style:
+// "12692.70" x 10 -> "126927", "0.00" -> "0". Rounded to the input's decimals
+// so float error can't leave a stray .0000001; "-", blanks, null pass through.
+// Mirrors scale_price in lambda_function.py.
+function scalePrice(v, factor) {
+  if (typeof v !== "string" || !/^-?\d+(\.\d+)?$/.test(v.trim())) return v;
+  const s = v.trim(), dot = s.indexOf(".");
+  const out = (Number(s) * factor).toFixed(dot === -1 ? 0 : s.length - dot - 1);
+  return out.indexOf(".") === -1 ? out : out.replace(/\.?0+$/, "");
+}
+
 function buildRecord(source, feedRows, allRows) {
-  const find = label => feedRows.find(r => r.label === label) || null;
+  const find = label => feedRows.find(r => r.label === label)
+    || feedRows.find(r => labelKey(r.label) === labelKey(label)) || null;
   const rows = source.rows.map((cfg, i) => {
     const cells = { buy: null, sell: null, high: null, low: null };
     if (cfg && cfg.split) {
@@ -425,6 +444,10 @@ function buildRecord(source, feedRows, allRows) {
         Object.assign(cells, { buy: f.buy, sell: f.sell, high: f.high, low: f.low });
         if (cfg.sell_col === 3) [cells.buy, cells.sell] = [cells.sell, cells.buy];
       }
+    }
+    // A dealer quoting per gram where the slot is per 10 g (SMS).
+    if (cfg && cfg.scale) {
+      Object.keys(cells).forEach(k => { cells[k] = scalePrice(cells[k], cfg.scale); });
     }
     return Object.assign({ label: CANONICAL_LABELS[i] }, cells, { note: rowNote(source, cfg, cells) });
   });
@@ -459,6 +482,8 @@ function startDirect() {
       const started = Date.now();
       try {
         const feedRows = await fetchFeed(source.url);
+        // "Not Found." with HTTP 200: keep the last numbers, mark offline.
+        if (!feedRows.length) throw new Error("feed returned no rates");
         const allRows = tagRows(feedRows, source.group);
         // Extra templates one at a time, as build_source_record does: parallel
         // requests to one dealer host stall. A failing one drops only its rows.

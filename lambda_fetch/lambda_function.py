@@ -6,6 +6,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 # boto3 is imported lazily inside handler() so this module can be imported
 # (and the fetch/parse logic exercised) on a local machine that has no AWS
@@ -193,8 +194,13 @@ SOURCES = [
         "url": "https://bcast.smsbullion.com:7768/VOTSBroadcastStreaming/Services/xml/GetLiveRateByTemplateID/smsbullion",
         "site_url": "https://smsbullion.com/LiveRates.html",
         # Besides the MCX quote, only per-gram 999 / 9999 city rates.
+        # By 14 Dec 2026 SMS publishes INDIA GOLD per gram (12692.70 /
+        # 12697.00) - exactly one tenth of the MCX quote JMD and SLN show per
+        # 10 g (126927 / 126970). "scale": 10 puts it on the same footing;
+        # all_rows keeps their raw per-gram figure. If SMS goes back to per
+        # 10 g, the card reads 10x too high: drop the scale.
         "rows": [
-            {"match": "exact", "label": "INDIA GOLD"},
+            {"match": "exact", "label": "INDIA GOLD", "scale": 10},
             None,
             None,
         ],
@@ -283,10 +289,40 @@ def to_num(s):
         return None
 
 
+_PLAIN_NUMBER = re.compile(r"-?\d+(\.\d+)?")
+
+
+def scale_price(value, factor):
+    """A published price times a whole-number factor, exactly and in the
+    feed's own style: "12692.70" x 10 -> "126927", "0.00" -> "0". A "-", a
+    blank or None passes through untouched."""
+    if not isinstance(value, str) or not _PLAIN_NUMBER.fullmatch(value.strip()):
+        return value
+    text = format(Decimal(value.strip()) * Decimal(factor), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def label_key(label):
+    """A label with case, spacing and trailing dots ignored."""
+    return " ".join(label.split()).rstrip(". ").casefold()
+
+
 def find_row(feed_rows, label):
-    """The whole row for an exact label match, or None."""
+    """The whole row for an exact label match, else for one that differs only
+    in case, spacing or trailing dots, else None.
+
+    Dealers rename rows that way - KJ Bullion's "Gold Current" became
+    "Gold Current.". Exact first, so a dealer publishing both forms, like
+    Vijaylaxmi's "GOLD COSTING" and "GOLD COSTING.", still gets the one
+    configured."""
     for row in feed_rows:
         if row["label"] == label:
+            return row
+    key = label_key(label)
+    for row in feed_rows:
+        if label_key(row["label"]) == key:
             return row
     return None
 
@@ -391,6 +427,11 @@ def row_note(source, row_cfg, cells):
 def build_source_record(source: dict, timestamp: str) -> dict:
     raw_text = fetch_feed(feed_url_for(source))
     feed_rows = parse_feed(raw_text)
+    if not feed_rows:
+        # Their server answers a template it doesn't have - or briefly can't
+        # serve - with HTTP 200 and the text "Not Found.". Fail the fetch, so
+        # the last good numbers stay up instead of a card of blanks.
+        raise ValueError("feed returned no rates: %r" % raw_text.strip()[:60])
 
     matched_rows = []
     for canonical_label, row_cfg in zip(CANONICAL_LABELS, source["rows"]):
@@ -406,14 +447,11 @@ def build_source_record(source: dict, timestamp: str) -> dict:
                 cells["low"] = sell_row["low"]
 
         elif row_cfg is not None:
-            found = None
-            for row in feed_rows:
-                if row_cfg["match"] == "exact" and row["label"] == row_cfg["label"]:
-                    found = row
-                    break
-                if row_cfg["match"] == "startswith" and row["label"].startswith(row_cfg["label"]):
-                    found = row
-                    break
+            if row_cfg["match"] == "exact":
+                found = find_row(feed_rows, row_cfg["label"])
+            else:   # "startswith"
+                found = next((row for row in feed_rows
+                              if row["label"].startswith(row_cfg["label"])), None)
 
             if found:
                 cells["buy"], cells["sell"] = found["buy"], found["sell"]
@@ -424,6 +462,10 @@ def build_source_record(source: dict, timestamp: str) -> dict:
                     cells["buy"], cells["sell"] = cells["sell"], cells["buy"]
                 if row_cfg.get("no_buy"):
                     cells["buy"] = None
+
+        if row_cfg is not None and row_cfg.get("scale"):
+            # A dealer quoting per gram where the slot is per 10 g (SMS).
+            cells = {col: scale_price(v, row_cfg["scale"]) for col, v in cells.items()}
 
         matched = {"label": canonical_label}
         matched.update(cells)
