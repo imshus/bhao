@@ -197,10 +197,12 @@ SOURCES = [
         # By 14 Dec 2026 SMS publishes INDIA GOLD per gram (12692.70 /
         # 12697.00) - exactly one tenth of the MCX quote JMD and SLN show per
         # 10 g (126927 / 126970). "scale": 10 puts it on the same footing;
-        # all_rows keeps their raw per-gram figure. If SMS goes back to per
-        # 10 g, the card reads 10x too high: drop the scale.
+        # all_rows keeps their raw per-gram figure. "scale_below" applies it
+        # only while the row is priced like a gram (gold per 10 g is well
+        # over 50,000), so if SMS goes back to per 10 g the row reads right
+        # as published instead of 10x too high.
         "rows": [
-            {"match": "exact", "label": "INDIA GOLD", "scale": 10},
+            {"match": "exact", "label": "INDIA GOLD", "scale": 10, "scale_below": 50000},
             None,
             None,
         ],
@@ -292,16 +294,41 @@ def to_num(s):
 _PLAIN_NUMBER = re.compile(r"-?\d+(\.\d+)?")
 
 
+def price_of(value):
+    """A published price as a Decimal; None for "-", a blank or None."""
+    if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value.strip()):
+        return Decimal(value.strip())
+    return None
+
+
 def scale_price(value, factor):
     """A published price times a whole-number factor, exactly and in the
     feed's own style: "12692.70" x 10 -> "126927", "0.00" -> "0". A "-", a
     blank or None passes through untouched."""
-    if not isinstance(value, str) or not _PLAIN_NUMBER.fullmatch(value.strip()):
+    price = price_of(value)
+    if price is None:
         return value
-    text = format(Decimal(value.strip()) * Decimal(factor), "f")
+    text = format(price * Decimal(factor), "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text
+
+
+def needs_scale(row_cfg, cells):
+    """Whether a row configured with "scale" is in the smaller unit right
+    now: always, unless "scale_below" is set and the row's sell (else buy)
+    price isn't under it - then the dealer has gone back to the slot's own
+    unit and the row is left as published."""
+    below = row_cfg.get("scale_below")
+    if below is None:
+        return True
+    price = price_of(cells["sell"])
+    if price is None:
+        price = price_of(cells["buy"])
+    return price is not None and price < below
+
+
+SCALED_NOTE = "Dealer quotes this per gram; shown x%d as the per-10 g rate"
 
 
 def label_key(label):
@@ -463,13 +490,17 @@ def build_source_record(source: dict, timestamp: str) -> dict:
                 if row_cfg.get("no_buy"):
                     cells["buy"] = None
 
-        if row_cfg is not None and row_cfg.get("scale"):
+        scaled = bool(row_cfg is not None and row_cfg.get("scale")
+                      and needs_scale(row_cfg, cells))
+        if scaled:
             # A dealer quoting per gram where the slot is per 10 g (SMS).
             cells = {col: scale_price(v, row_cfg["scale"]) for col, v in cells.items()}
 
         matched = {"label": canonical_label}
         matched.update(cells)
-        matched["note"] = row_note(source, row_cfg, cells)
+        # A scaled row says so: the number isn't the dealer's own figure.
+        matched["note"] = row_note(source, row_cfg, cells) or (
+            SCALED_NOTE % row_cfg["scale"] if scaled else None)
         matched_rows.append(matched)
 
     # Badla Bhaw: diff1 = Cash sell - Future buy; diff2 = RTGS sell - Future buy.

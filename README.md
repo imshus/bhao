@@ -225,7 +225,7 @@ rather than the label:
 | kp_bullion | `GOLD COSTING` | - | `GOLD 995 RTGS 1 KG` (ex-GST, the dealer's own RTGS label) |
 | vijaylaxmi_bullion | `GOLD COSTING.` (the one with the MCX bid/ask; plain `GOLD COSTING` shows one price both sides) | - | `GOLD 995 WITH GST` |
 | kj_bullion | `Gold Current` (now published as `Gold Current.`) | - | - |
-| sms_bullion | `INDIA GOLD` x 10 (published per gram, see below) | - | - |
+| sms_bullion | `INDIA GOLD`, x 10 while it's published per gram (see below) | - | - |
 | sln_bullion | `India Gold` | - | - |
 
 Labels are matched exactly first, then ignoring case, spacing and trailing
@@ -243,8 +243,12 @@ By 14 Dec 2026 SMS publishes `INDIA GOLD` **per gram** with two decimals
 (`12692.70 / 12697.00`), exactly one tenth of the MCX quote JMD and SLN show
 per 10 g (`126927 / 126970`) - matched to the rupee across repeated samples.
 Its row carries `"scale": 10`, so the card reads the same per-10 g quote as
-every other dealer; `all_rows` keeps SMS's raw per-gram figure. If SMS goes
-back to per 10 g, the card will read 10x too high: remove the `scale`.
+every other dealer; `all_rows` keeps SMS's raw per-gram figure. It also
+carries `"scale_below": 50000`: the x10 applies only while the row's sell
+price (else its buy) is under 50,000, so if SMS goes back to per 10 g
+(1,25,000-odd) the row is shown as published, not 10x too high. While a row
+is scaled it carries the note "Dealer quotes this per gram; shown x10 as the
+per-10 g rate", the ? next to its label on the card.
 
 SLN's feed answers on port 443 (`https://bcast.slnbullion.com/...`); 7768
 times out for that host.

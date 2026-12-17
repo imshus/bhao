@@ -365,8 +365,9 @@ const DIRECT_SOURCES = [
     rows: [{ label: "Gold Current" }, null, null] },
   { id: "sms_bullion", name: "SMS Bullion", site_url: "https://smsbullion.com/LiveRates.html",
     url: FEED.replace("%s", "smsbullion.com") + "smsbullion",
-    // INDIA GOLD is per gram now (12692.70); x10 is the per-10 g MCX quote.
-    rows: [{ label: "INDIA GOLD", scale: 10 }, null, null] },
+    // INDIA GOLD is per gram now (12692.70); x10 is the per-10 g MCX quote,
+    // applied only while it's priced under 50,000 (see needs_scale).
+    rows: [{ label: "INDIA GOLD", scale: 10, scale_below: 50000 }, null, null] },
   { id: "sln_bullion", name: "SLN Bullion", site_url: "https://slnbullion.in/",
     url: FEED_443.replace("%s", "slnbullion.com") + "sln",
     extra_feeds: [{ group: "MJDMA", url: FEED_443.replace("%s", "slnbullion.com") + "slnmjdma" }],
@@ -428,6 +429,16 @@ function scalePrice(v, factor) {
   return out.indexOf(".") === -1 ? out : out.replace(/\.?0+$/, "");
 }
 
+// Mirrors needs_scale: with scale_below, only a row whose sell (else buy)
+// price is under it is in the smaller unit; at or above, it's left alone.
+function needsScale(cfg, cells) {
+  if (cfg.scale_below == null) return true;
+  const priceOf = v => typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null;
+  let price = priceOf(cells.sell);
+  if (price === null) price = priceOf(cells.buy);
+  return price !== null && price < cfg.scale_below;
+}
+
 function buildRecord(source, feedRows, allRows) {
   const find = label => feedRows.find(r => r.label === label)
     || feedRows.find(r => labelKey(r.label) === labelKey(label)) || null;
@@ -446,10 +457,14 @@ function buildRecord(source, feedRows, allRows) {
       }
     }
     // A dealer quoting per gram where the slot is per 10 g (SMS).
-    if (cfg && cfg.scale) {
+    const scaled = !!(cfg && cfg.scale && needsScale(cfg, cells));
+    if (scaled) {
       Object.keys(cells).forEach(k => { cells[k] = scalePrice(cells[k], cfg.scale); });
     }
-    return Object.assign({ label: CANONICAL_LABELS[i] }, cells, { note: rowNote(source, cfg, cells) });
+    // A scaled row says so, as SCALED_NOTE does on the server.
+    const note = rowNote(source, cfg, cells)
+      || (scaled ? "Dealer quotes this per gram; shown x" + cfg.scale + " as the per-10 g rate" : null);
+    return Object.assign({ label: CANONICAL_LABELS[i] }, cells, { note });
   });
 
   // Badla Bhaw: Cash / RTGS sell minus Gold Future MCX buy.
